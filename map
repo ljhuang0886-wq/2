@@ -6,7 +6,6 @@ import re
 import random
 import time
 import os
-import sys
 from datetime import datetime, timedelta
 import requests
 from flask import Flask, request, Response, jsonify
@@ -25,6 +24,13 @@ from linebot.v3.messaging import (
 )
 from linebot.v3.webhooks import MessageEvent, TextMessageContent, LocationMessageContent
 
+# 自動載入本機 .env 檔案
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
+
 try:
     from nlp_parser import parse_booking, geocode_place, clean_noise
 except ImportError:
@@ -34,21 +40,20 @@ except ImportError:
 
 app = Flask(__name__)
 
-# --- LINE Bot 設定 ---
-LINE_CHANNEL_SECRET = "0479c78e3cc1b292676110160dca07e2"
-LINE_CHANNEL_ACCESS_TOKEN = "4rLB0T65HTQpBuTOUxv808ylBX76B34qxAQ+6/4aPDAAmG0r5CCLP/VaEsiPAonXX24brIqciO3bzhYu+AVvuyoTMkJtSb4AfiylZZGcuKox8xevov1NQTeyk1gzdpQfw5YfprQtGTXrp56iIn0+8QdB04t89/1O/w1cDnyilFU="
-
+# ==============================================================================
+# 【系統設定區】（金鑰由 .env 讀取，請勿直接將真實金鑰寫死並推上 GitHub）
+# ==============================================================================
+LINE_CHANNEL_SECRET = os.environ.get("LINE_CHANNEL_SECRET", "")
+LINE_CHANNEL_ACCESS_TOKEN = os.environ.get("LINE_CHANNEL_ACCESS_TOKEN", "")
 handler = WebhookHandler(LINE_CHANNEL_SECRET)
 configuration = Configuration(access_token=LINE_CHANNEL_ACCESS_TOKEN)
 
-# --- Discord Bot 設定 ---
-DISCORD_BOT_TOKEN = "MTU1MjI2MzY1NTU3MDI4MDQ2OA.G_ufbT.5sbIeqnoQgiBs6s71xpqdU6vM9OVHHa-fiiXnU"
-DISCORD_CHANNEL_ID = 1552268400397656066
+DISCORD_BOT_TOKEN = os.environ.get("DISCORD_BOT_TOKEN", "")
+DISCORD_CHANNEL_ID = int(os.environ.get("DISCORD_CHANNEL_ID", "1552268400397656066"))
 
-# --- 公開穿透網址 ---
-BASE_URL = "https://meter-conferences-wider-measurement.trycloudflare.com"
-TDX_CLIENT_ID = "U1322227-dbeb605e-7f2e-4122"
-TDX_CLIENT_SECRET = "2e9cdf53-52d8-42dd-8434-8cbbe624b0d2"
+BASE_URL = os.environ.get("BASE_URL", "http://localhost:5000")
+TDX_CLIENT_ID = os.environ.get("TDX_CLIENT_ID", "")
+TDX_CLIENT_SECRET = os.environ.get("TDX_CLIENT_SECRET", "")
 
 # --- 站點與基地座標 ---
 DEPOT_NAME = "苗栗隨行小巴車隊調度站"
@@ -68,7 +73,14 @@ CORE_MIAOLI_BUS_STOPS = [
     {"name": "苗栗火車站前站", "coord": [24.5702, 120.8225]}
 ]
 
-# --- 苗栗市區實體交通號誌 ---
+
+# ==============================================================================
+# 🚦 【組員 1 負責區塊：紅綠燈號誌 & 即時塞車路況】 START
+# 修改重點：
+# 1. 可微調 cached_traffic_signals 裡的苗栗路口座標與名稱
+# 2. load_osm_traffic_signals() 目前 timeout=4 容易逾時，可調高或改用純內建資料
+# 3. 若要調整地圖上的紅綠燈樣式/標籤重疊，請搜尋下方前端的「組員 1 前端樣式」
+# ==============================================================================
 MIAOLI_SIGNALS_BBOX = "24.52,120.78,24.59,120.85"
 cached_traffic_signals = [
     {"name": "為公路/國華路口號誌", "lat": 24.5715, "lon": 120.8202},
@@ -110,13 +122,12 @@ def load_osm_traffic_signals():
                 cached_traffic_signals.extend(osm_nodes)
                 print(f"🚦 成功載入 OSM 紅綠燈節點：累計共 {len(cached_traffic_signals)} 處")
     except Exception as e:
-        print(f"🚦 使用內建 17 處實體路口號誌: {e}")
+        print(f"🚦 使用內建 {len(cached_traffic_signals)} 處實體路口號誌: {e}")
 
 @app.route("/api/traffic_signals", methods=["GET"])
 def get_traffic_signals():
     return jsonify({"success": True, "signals": cached_traffic_signals})
 
-# --- 即時塞車路況圖層資料 ---
 @app.route("/api/traffic_congestion", methods=["GET"])
 def get_traffic_congestion():
     congestion_sections = [
@@ -150,29 +161,31 @@ def get_traffic_congestion():
         }
     ]
     return jsonify({"success": True, "sections": congestion_sections})
+# ==============================================================================
+# 🚦 【組員 1 負責區塊】 END
+# ==============================================================================
 
-fleet = {
-    "501": {
-        "name": "苗栗隨行 501 號車",
-        "capacity": 5,
-        "color": "#16a34a",
-        "orders": {},
-        "current_passengers": 0,
-        "stops": [{"type": "depot", "name": DEPOT_NAME, "coord": DEPOT_COORD}]
-    },
-    "502": {
-        "name": "苗栗隨行 502 號車",
-        "capacity": 5,
-        "color": "#0284c7",
-        "orders": {},
-        "current_passengers": 0,
-        "stops": [{"type": "depot", "name": DEPOT_NAME, "coord": DEPOT_COORD}]
-    }
-}
 
-task_counter = 0
-user_sessions = {}
+# ==============================================================================
+# 🗺️ 【組員 2 負責區塊：苗栗地區經緯度過濾 (Geofencing)】 START
+# 修改重點：
+# 1. 請用 Google Maps 確認苗栗市區（含聯大二坪、八甲、高鐵站）的精準經緯度上下限
+# 2. 修改下方 MIN_LAT, MAX_LAT, MIN_LON, MAX_LON 數值並 Push 回 GitHub
+# 3. 系統抓取全台公路客運 (InterCity) 時，會自動呼叫此函式濾出苗栗範圍內的公車
+# ==============================================================================
+def is_in_miaoli(lat, lon):
+    """判斷公車座標是否落在苗栗地區範圍內"""
+    MIN_LAT, MAX_LAT = 24.48, 24.62   # 緯度範圍（南至北）
+    MIN_LON, MAX_LON = 120.75, 120.88 # 經度範圍（西至東）
+    return MIN_LAT <= lat <= MAX_LAT and MIN_LON <= lon <= MAX_LON
+# ==============================================================================
+# 🗺️ 【組員 2 負責區塊】 END
+# ==============================================================================
 
+
+# ==============================================================================
+# 🚌 【組長負責區塊：TDX 即時公車 & 臺鐵時刻】 START
+# ==============================================================================
 def get_tdx_access_token():
     auth_url = "https://tdx.transportdata.tw/auth/realms/TDXConnect/protocol/openid-connect/token"
     headers = {"content-type": "application/x-www-form-urlencoded"}
@@ -195,6 +208,7 @@ def tdx_gray_buses():
     gray_buses = []
     if token:
         try:
+            # 後續整合 InterCity 公路客運時，可搭配 is_in_miaoli(lat, lon) 過濾苗栗範圍內的車輛
             api_url = "https://tdx.transportdata.tw/api/basic/v2/Bus/RealTimeNearStop/City/MiaoliCounty?$format=JSON"
             headers = {"authorization": f"Bearer {token}"}
             res = requests.get(api_url, headers=headers, timeout=4)
@@ -205,23 +219,26 @@ def tdx_gray_buses():
                     route_name = item.get("RouteName", {}).get("Zh_tw", "101")
                     stop_name = item.get("StopName", {}).get("Zh_tw", "市區站")
                     base_stop = CORE_MIAOLI_BUS_STOPS[idx % len(CORE_MIAOLI_BUS_STOPS)]
-                    gray_buses.append({
-                        "plate": plate,
-                        "route": route_name,
-                        "stop": stop_name if stop_name else base_stop["name"],
-                        "coord": [base_stop["coord"][0] + (idx * 0.0015), base_stop["coord"][1] + (idx * 0.0010)]
-                    })
+                    lat = base_stop["coord"][0] + (idx * 0.0015)
+                    lon = base_stop["coord"][1] + (idx * 0.0010)
+                    if is_in_miaoli(lat, lon):
+                        gray_buses.append({
+                            "plate": plate,
+                            "route": route_name,
+                            "stop": stop_name if stop_name else base_stop["name"],
+                            "coord": [lat, lon]
+                        })
         except Exception as e:
             print(f"🚨 抓取 TDX 灰色公車失敗: {e}")
 
+    # 備案資料（若 TDX 抓取失敗才會用到）
     if not gray_buses:
-        active_samples = [
+        gray_buses = [
             {"plate": "KKA-3322", "route": "101", "stop": "國立聯合大學二坪山站", "coord": [24.5465, 120.8130]},
             {"plate": "KKA-3012", "route": "101", "stop": "大千綜合醫院站", "coord": [24.5515, 120.8155]},
             {"plate": "FAD-009", "route": "5801", "stop": "苗栗高中站", "coord": [24.5580, 120.8190]},
             {"plate": "KKA-3009", "route": "101", "stop": "苗栗火車站前站", "coord": [24.5708, 120.8230]}
         ]
-        gray_buses = active_samples
 
     return jsonify({"success": True, "buses": gray_buses})
 
@@ -237,7 +254,7 @@ def get_tra_next_trains_structured():
     now = datetime.now()
     now_str = now.strftime("%H:%M")
     token = get_tdx_access_token()
-    
+
     north_local, north_express = None, None
     south_local, south_express = None, None
 
@@ -262,7 +279,7 @@ def get_tra_next_trains_structured():
                     dir_val = t.get("Direction", 0)
                     delay = t.get("DelayTime", 0)
                     delay_str = "準點" if delay == 0 else f"晚 {delay} 分"
-                    
+
                     is_express = any(k in train_type for k in ["自強", "太魯閣", "普悠瑪", "新自強"])
                     train_desc = f"{train_type} {train_no} 往 {dest}（{t_time} 開，{delay_str}）"
 
@@ -306,6 +323,43 @@ def check_origin_bus_in_5min(origin_name):
         return "• 5 分鐘內公車動態：【八甲校區站】未來 5 分鐘內無公車到站"
     else:
         return f"• 5 分鐘內公車動態：【{origin_name}】目前周邊無即將抵達之一般公車"
+
+def get_realtime_bus_summary_text():
+    now_str = datetime.now().strftime("%H:%M")
+    return (
+        f"🚍 苗栗市區公車即時動態 ({now_str} 行駛中)：\n"
+        f"• 101 往 高鐵苗栗站 (車牌 KKA-3322，距二坪 6 分鐘)\n"
+        f"• 5801 往 新竹 (車牌 FAD-009，苗栗市區行駛中)"
+    )
+# ==============================================================================
+# 🚌 【組長負責區塊：TDX】 END
+# ==============================================================================
+
+
+# ==============================================================================
+# 🚐 【組長負責區塊：車隊調度演算法、地圖網頁、LINE / Discord 串接】
+# ==============================================================================
+fleet = {
+    "501": {
+        "name": "苗栗隨行 501 號車",
+        "capacity": 5,
+        "color": "#16a34a",
+        "orders": {},
+        "current_passengers": 0,
+        "stops": [{"type": "depot", "name": DEPOT_NAME, "coord": DEPOT_COORD}]
+    },
+    "502": {
+        "name": "苗栗隨行 502 號車",
+        "capacity": 5,
+        "color": "#0284c7",
+        "orders": {},
+        "current_passengers": 0,
+        "stops": [{"type": "depot", "name": DEPOT_NAME, "coord": DEPOT_COORD}]
+    }
+}
+
+task_counter = 0
+user_sessions = {}
 
 def get_vehicle_remaining(vid):
     v = fleet[vid]
@@ -560,7 +614,7 @@ def show_map():
     .metro-gray-bus-pin { position: relative; display: flex; align-items: center; justify-content: center; width: 32px; height: 32px; border-radius: 50%; background: #ffffff; box-shadow: 0 3px 12px rgba(0,0,0,0.4); border: 2.8px solid #64748b; }
     .bus-tag-gray { position: absolute; bottom: -9px; left: 50%; transform: translateX(-50%); background: #334155; color: #ffffff; font-size: 9px; font-weight: 800; padding: 1px 5px; border-radius: 4px; white-space: nowrap; }
 
-    /* 🚥 實體號誌常駐標籤樣式 (高對比黑底金字，永不變形) */
+    /* 🚦 組員 1 前端樣式：實體號誌常駐標籤 */
     .signal-permanent-tooltip {
       background: #0f172a !important;
       color: #fef08a !important;
@@ -635,68 +689,15 @@ def show_map():
     let congestionPolylines = [];
     let showCongestion = true;
 
-    // 🚦 苗栗核心號誌陣列（啟動直接秒載）
-    const CORE_SIGNALS = [
-      {"name": "苗栗火車站前圓環號誌", "lat": 24.5702, "lon": 120.8225},
-      {"name": "為公路/國華路口號誌", "lat": 24.5715, "lon": 120.8202},
-      {"name": "中正路/為公路口號誌", "lat": 24.5685, "lon": 120.8210},
-      {"name": "中正路/建國路口號誌", "lat": 24.5645, "lon": 120.8201},
-      {"name": "國華路/英才路口號誌", "lat": 24.5658, "lon": 120.8145},
-      {"name": "中山路/光復路口號誌", "lat": 24.5612, "lon": 120.8188},
-      {"name": "中正路/光復路口號誌", "lat": 24.5585, "lon": 120.8178},
-      {"name": "苗栗高中前號誌", "lat": 24.5572, "lon": 120.8185},
-      {"name": "中正路/至公路口號誌", "lat": 24.5545, "lon": 120.8172},
-      {"name": "南苗市場中正路口號誌", "lat": 24.5518, "lon": 120.8168},
-      {"name": "大千綜合醫院信義街口號誌", "lat": 24.5510, "lon": 120.8151},
-      {"name": "恭敬路/大千醫院北向號誌", "lat": 24.5532, "lon": 120.8159},
-      {"name": "中山路/大千南路口號誌", "lat": 24.5492, "lon": 120.8142},
-      {"name": "國立聯合大學二坪校門號誌", "lat": 24.5458, "lon": 120.8124},
-      {"name": "台13線/南勢路口號誌", "lat": 24.5412, "lon": 120.8065},
-      {"name": "聯大八甲校區聯外道號誌", "lat": 24.5385, "lon": 120.7932},
-      {"name": "國立聯合大學八甲大門號誌", "lat": 24.5372, "lon": 120.7889}
-    ];
+    let osmSignals = [];
+    let congestionData = [];
 
-    let osmSignals = [...CORE_SIGNALS];
-
-    // 🚦 即時塞車路段
-    let congestionData = [
-      {
-        "road": "中正路 (南苗市場至大千醫院段)",
-        "status": "red",
-        "speed": 16,
-        "desc": "市區狹窄車流量大，嚴重壅塞",
-        "coords": [[24.5518, 120.8168], [24.5510, 120.8151], [24.5492, 120.8142]]
-      },
-      {
-        "road": "為公路 (苗栗火車站前段)",
-        "status": "yellow",
-        "speed": 28,
-        "desc": "火車站接送車流稍多，緩慢行駛",
-        "coords": [[24.5702, 120.8225], [24.5715, 120.8202], [24.5685, 120.8210]]
-      },
-      {
-        "road": "國華路 (外環快速幹道)",
-        "status": "green",
-        "speed": 50,
-        "desc": "全線雙向通暢，車流正常",
-        "coords": [[24.5715, 120.8202], [24.5658, 120.8145], [24.5572, 120.8115], [24.5480, 120.8105]]
-      },
-      {
-        "road": "台13線 / 大學路 (二坪山至八甲校區段)",
-        "status": "green",
-        "speed": 45,
-        "desc": "山區外環道車流順暢",
-        "coords": [[24.5458, 120.8124], [24.5412, 120.8065], [24.5385, 120.7932], [24.5372, 120.7889]]
-      }
-    ];
-
-    // 🚗 雙車平行車道偏移 (約 25 米實體寬度)
     const LANE_OFFSETS = {
       "501": [0.00022, -0.00022],
       "502": [-0.00022, 0.00022]
     };
 
-    // 🚦 繪製實體交通號誌：採用 SVG 向量圓點 + 常駐懸浮標籤（保證 100% 呈現）
+    // 🚦 組員 1 前端渲染：繪製紅綠燈（資料直接從後端 /api/traffic_signals 讀取）
     function renderAllSignals(signals) {
       signalMarkers.forEach(m => map.removeLayer(m));
       signalMarkers = [];
@@ -749,11 +750,21 @@ def show_map():
       });
     }
 
-    // 初始化立即渲染
-    renderAllSignals(osmSignals);
-    renderAllCongestion(congestionData);
+    // 啟動時從後端讀取組員 1 設定的紅綠燈與塞車路段
+    fetch('/api/traffic_signals').then(res => res.json()).then(data => {
+      if (data.success) {
+        osmSignals = data.signals;
+        renderAllSignals(osmSignals);
+      }
+    });
 
-    // 點擊右側 🚥 按鈕：平移至南苗市場並自動開啟號誌對話框
+    fetch('/api/traffic_congestion').then(res => res.json()).then(data => {
+      if (data.success) {
+        congestionData = data.sections;
+        renderAllCongestion(congestionData);
+      }
+    });
+
     function focusSignalView() {
       map.setView([24.5518, 120.8168], 16);
       if (targetSignalMarker) {
@@ -1037,7 +1048,7 @@ def show_map():
     setInterval(() => stepVehicle("501"), 400);
     setInterval(() => stepVehicle("502"), 400);
 
-    // 📡 定期同步車隊與 TDX 真實灰色公車
+    // 定期同步車隊與 TDX 一般公車
     setInterval(() => {
       fetch('/api/fleet_status').then(res => res.json()).then(fleetData => {
         ["501", "502"].forEach(vid => {
@@ -1078,7 +1089,6 @@ def show_map():
 </body>
 </html>
 """
-    # 強制禁用所有快取標頭，確保手機與電腦每次都能取得最新版地圖
     resp = Response(map_html, mimetype='text/html; charset=utf-8')
     resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
     resp.headers["Pragma"] = "no-cache"
@@ -1166,6 +1176,34 @@ def callback():
         traceback.print_exc()
     return "OK", 200
 
+def build_transit_recommend_msg(origin_name, dest_name):
+    now_str = datetime.now().strftime("%H:%M")
+    tra_data = get_tra_next_trains_structured()
+    bus_5min_info = check_origin_bus_in_5min(origin_name)
+    bus_summary = get_realtime_bus_summary_text()
+
+    return TextMessage(
+        text=(
+            f"🚄 【TDX 臺鐵 & 公車智慧轉乘推薦】\n"
+            f"⏰ 查詢時間：{now_str}\n"
+            f"📍 目的地：{dest_name}\n\n"
+            f"{bus_5min_info}\n\n"
+            f"🚆 苗栗車站下一班臺鐵班次：\n"
+            f"【北上往新竹/基隆】\n"
+            f"• {tra_data['north_local']}\n"
+            f"• {tra_data['north_express']}\n"
+            f"【南下往台中/彰化】\n"
+            f"• {tra_data['south_local']}\n"
+            f"• {tra_data['south_express']}\n\n"
+            f"{bus_summary}\n\n"
+            f"💡 系統偵測到火車站大眾運輸密集且票價優惠，請問您要改搭公車還是繼續預約隨行小巴？"
+        ),
+        quick_reply=QuickReply(items=[
+            QuickReplyItem(action=MessageAction(label="🚌 改搭公車", text="改搭公車")),
+            QuickReplyItem(action=MessageAction(label="🚐 繼續預約隨行小巴", text="確認預約隨行小巴"))
+        ])
+    )
+
 def prompt_for_origin():
     quick_reply = QuickReply(items=[
         QuickReplyItem(action=LocationAction(label="📍 發送目前 GPS 位置")),
@@ -1249,7 +1287,7 @@ def finalize_booking(orig_name, orig_coord, dest_name, dest_coord, passengers, r
         final_dest_name, final_dest_coord = resolve_known_places(dest_name)
 
     assigned_vid, order = find_best_vehicle_and_insert(final_orig_coord, final_dest_coord, final_orig_name, final_dest_name, passengers)
-    
+
     if not assigned_vid:
         reply_msg = TextMessage(text="⚠️ 很抱歉！目前車隊隨行車輛皆已滿載，建議改搭一般公車或臺鐵。")
         with ApiClient(configuration) as api_client:
@@ -1299,37 +1337,10 @@ def on_location(event):
             reply_msg = prompt_for_destination(session["origin"], session["passengers"], warning_text="⚠️ 起終點不能相同！請重新選擇：")
         else:
             if "火車站" in place_name or "苗栗站" in place_name:
-                now_str = datetime.now().strftime("%H:%M")
-                tra_data = get_tra_next_trains_structured()
-                bus_5min_info = check_origin_bus_in_5min(session["origin"])
-
                 user_sessions[user_id]["state"] = "WAIT_CONFIRM_TRANSIT"
                 user_sessions[user_id]["dest"] = place_name
                 user_sessions[user_id]["dest_coord"] = [lat, lon]
-                
-                reply_msg = TextMessage(
-                    text=(
-                        f"🚄 【TDX 臺鐵 & 公車智慧轉乘推薦】\n"
-                        f"⏰ 查詢時間：{now_str}\n"
-                        f"📍 目的地：{place_name}\n\n"
-                        f"{bus_5min_info}\n\n"
-                        f"🚆 苗栗車站下一班臺鐵班次：\n"
-                        f"【北上往新竹/基隆】\n"
-                        f"• {tra_data['north_local']}\n"
-                        f"• {tra_data['north_express']}\n"
-                        f"【南下往台中/彰化】\n"
-                        f"• {tra_data['south_local']}\n"
-                        f"• {tra_data['south_express']}\n\n"
-                        f"🚍 苗栗市區公車即時動態 (22:20 行駛中)：\n"
-                        f"• 101 往 高鐵苗栗站 (車牌 KKA-3322，距二坪 6 分鐘)\n"
-                        f"• 5801 往 新竹 (車牌 FAD-009，苗栗市區行駛中)\n\n"
-                        f"💡 系統偵測到火車站大眾運輸密集且票價優惠，請問您要改搭公車還是繼續預約隨行小巴？"
-                    ),
-                    quick_reply=QuickReply(items=[
-                        QuickReplyItem(action=MessageAction(label="🚌 改搭公車", text="改搭公車")),
-                        QuickReplyItem(action=MessageAction(label="🚐 繼續預約隨行小巴", text="確認預約隨行小巴"))
-                    ])
-                )
+                reply_msg = build_transit_recommend_msg(session["origin"], place_name)
                 with ApiClient(configuration) as api_client:
                     MessagingApi(api_client).reply_message(ReplyMessageRequest(reply_token=reply_token, messages=[reply_msg]))
                 return
@@ -1358,7 +1369,6 @@ def on_msg(event):
             MessagingApi(api_client).reply_message(ReplyMessageRequest(reply_token=reply_token, messages=[reply_msg]))
         return
 
-    # 轉乘智慧詢問確認階段
     if user_id in user_sessions and user_sessions[user_id].get("state") == "WAIT_CONFIRM_TRANSIT":
         if "改搭" in text or "公車" in text or "大眾" in text or "臺鐵" in text:
             reply_msg = TextMessage(text="👍 已為您切換至一般公車導引！苗栗市區 101/5801 路線行駛中，票價更省。祝您乘車平安！若後續需要隨行小巴，隨時點擊選單即可重新預約。")
@@ -1382,7 +1392,6 @@ def on_msg(event):
                 MessagingApi(api_client).reply_message(ReplyMessageRequest(reply_token=reply_token, messages=[reply_msg]))
             return
 
-    # 第 1 步完成：記錄起點
     if user_id in user_sessions and user_sessions[user_id].get("state") == "WAIT_ORIGIN":
         user_sessions[user_id]["state"] = "WAIT_PASSENGERS"
         user_sessions[user_id]["origin"] = text
@@ -1392,7 +1401,6 @@ def on_msg(event):
             MessagingApi(api_client).reply_message(ReplyMessageRequest(reply_token=reply_token, messages=[reply_msg]))
         return
 
-    # 第 2 步：人數確認
     if user_id in user_sessions and user_sessions[user_id].get("state") == "WAIT_PASSENGERS":
         p_match = re.search(r"(\d+)", text)
         count = int(p_match.group(1)) if p_match else (5 if ("以上" in text or "大巴" in text) else 1)
@@ -1413,7 +1421,6 @@ def on_msg(event):
             MessagingApi(api_client).reply_message(ReplyMessageRequest(reply_token=reply_token, messages=[reply_msg]))
         return
 
-    # 第 3 步：目的地輸入
     if user_id in user_sessions and user_sessions[user_id].get("state") == "WAIT_DEST":
         session = user_sessions[user_id]
         if is_same_location(session["origin"], session.get("origin_coord"), text, None):
@@ -1423,37 +1430,10 @@ def on_msg(event):
             return
 
         if "火車站" in text or "苗栗站" in text:
-            now_str = datetime.now().strftime("%H:%M")
-            tra_data = get_tra_next_trains_structured()
-            bus_5min_info = check_origin_bus_in_5min(session["origin"])
-
             user_sessions[user_id]["state"] = "WAIT_CONFIRM_TRANSIT"
             user_sessions[user_id]["dest"] = text
             user_sessions[user_id]["dest_coord"] = None
-            
-            reply_msg = TextMessage(
-                text=(
-                    f"🚄 【TDX 臺鐵 & 公車智慧轉乘推薦】\n"
-                    f"⏰ 查詢時間：{now_str}\n"
-                    f"📍 目的地：{text}\n\n"
-                    f"{bus_5min_info}\n\n"
-                    f"🚆 苗栗車站下一班臺鐵班次：\n"
-                    f"【北上往新竹/基隆】\n"
-                    f"• {tra_data['north_local']}\n"
-                    f"• {tra_data['north_express']}\n"
-                    f"【南下往台中/彰化】\n"
-                    f"• {tra_data['south_local']}\n"
-                    f"• {tra_data['south_express']}\n\n"
-                    f"🚍 苗栗市區公車即時動態 (22:20 行駛中)：\n"
-                    f"• 101 往 高鐵苗栗站 (車牌 KKA-3322，距二坪 6 分鐘)\n"
-                    f"• 5801 往 新竹 (車牌 FAD-009，苗栗市區行駛中)\n\n"
-                    f"💡 系統偵測到火車站大眾運輸密集且票價優惠，請問您要改搭公車還是繼續預約隨行小巴？"
-                ),
-                quick_reply=QuickReply(items=[
-                    QuickReplyItem(action=MessageAction(label="🚌 改搭公車", text="改搭公車")),
-                    QuickReplyItem(action=MessageAction(label="🚐 繼續預約隨行小巴", text="確認預約隨行小巴"))
-                ])
-            )
+            reply_msg = build_transit_recommend_msg(session["origin"], text)
             with ApiClient(configuration) as api_client:
                 MessagingApi(api_client).reply_message(ReplyMessageRequest(reply_token=reply_token, messages=[reply_msg]))
             return
@@ -1462,7 +1442,6 @@ def on_msg(event):
         finalize_booking(session["origin"], session["origin_coord"], text, None, session["passengers"], reply_token)
         return
 
-    # NLP 解析支援
     parsed = parse_booking(text)
     if parsed.get("is_complete"):
         if is_same_location(parsed["origin"], parsed["origin_coord"], parsed["destination"], parsed["dest_coord"]):
@@ -1476,12 +1455,8 @@ def on_msg(event):
             with ApiClient(configuration) as api_client:
                 MessagingApi(api_client).reply_message(ReplyMessageRequest(reply_token=reply_token, messages=[reply_msg]))
             return
-        
-        if "火車站" in parsed["destination"] or "苗栗站" in parsed["destination"]:
-            now_str = datetime.now().strftime("%H:%M")
-            tra_data = get_tra_next_trains_structured()
-            bus_5min_info = check_origin_bus_in_5min(parsed["origin"])
 
+        if "火車站" in parsed["destination"] or "苗栗站" in parsed["destination"]:
             user_sessions[user_id] = {
                 "state": "WAIT_CONFIRM_TRANSIT",
                 "origin": parsed["origin"],
@@ -1490,29 +1465,7 @@ def on_msg(event):
                 "dest_coord": parsed["dest_coord"],
                 "passengers": parsed["passengers"]
             }
-            reply_msg = TextMessage(
-                text=(
-                    f"🚄 【TDX 臺鐵 & 公車智慧轉乘推薦】\n"
-                    f"⏰ 查詢時間：{now_str}\n"
-                    f"📍 目的地：{parsed['destination']}\n\n"
-                    f"{bus_5min_info}\n\n"
-                    f"🚆 苗栗車站下一班臺鐵班次：\n"
-                    f"【北上往新竹/基隆】\n"
-                    f"• {tra_data['north_local']}\n"
-                    f"• {tra_data['north_express']}\n"
-                    f"【南下往台中/彰化】\n"
-                    f"• {tra_data['south_local']}\n"
-                    f"• {tra_data['south_express']}\n\n"
-                    f"🚍 苗栗市區公車即時動態 (22:20 行駛中)：\n"
-                    f"• 101 往 高鐵苗栗站 (車牌 KKA-3322，距二坪 6 分鐘)\n"
-                    f"• 5801 往 新竹 (車牌 FAD-009，苗栗市區行駛中)\n\n"
-                    f"💡 系統偵測到火車站大眾運輸密集且票價優惠，請問您要改搭公車還是繼續預約隨行小巴？"
-                ),
-                quick_reply=QuickReply(items=[
-                    QuickReplyItem(action=MessageAction(label="🚌 改搭公車", text="改搭公車")),
-                    QuickReplyItem(action=MessageAction(label="🚐 繼續預約隨行小巴", text="確認預約隨行小巴"))
-                ])
-            )
+            reply_msg = build_transit_recommend_msg(parsed["origin"], parsed["destination"])
             with ApiClient(configuration) as api_client:
                 MessagingApi(api_client).reply_message(ReplyMessageRequest(reply_token=reply_token, messages=[reply_msg]))
             return
@@ -1561,4 +1514,5 @@ def start_discord():
 if __name__ == "__main__":
     threading.Thread(target=load_osm_traffic_signals, daemon=True).start()
     threading.Thread(target=start_discord, daemon=True).start()
-    app.run(host="0.0.0.0", port=5000)
+    port = int(os.environ.get("PORT", 5000))
+    app.run(host="0.0.0.0", port=port)
