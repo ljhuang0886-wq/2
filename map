@@ -94,7 +94,7 @@ cached_traffic_signals = [
     {"name": "中正路/至公路口號誌", "lat": 24.5545, "lon": 120.8172},
     {"name": "南苗市場中正路口號誌", "lat": 24.5518, "lon": 120.8168},
     {"name": "大千綜合醫院信義街口號誌", "lat": 24.5510, "lon": 120.8151},
-    {"name": "恭敬路/大千醫院北向號誌", "lat": 24.5532, "lon": 120.8159},
+    {"name": "恭敬路/大千醫院北向號誌", "lat": 24.550876, "lon": 120.815226},
     {"name": "中山路/大千南路口號誌", "lat": 24.5492, "lon": 120.8142},
     {"name": "國立聯合大學二坪校門號誌", "lat": 24.5458, "lon": 120.8124},
     {"name": "台13線/南勢路口號誌", "lat": 24.5412, "lon": 120.8065},
@@ -102,27 +102,39 @@ cached_traffic_signals = [
     {"name": "國立聯合大學八甲大門號誌", "lat": 24.5372, "lon": 120.7889}
 ]
 
+
 def load_osm_traffic_signals():
     global cached_traffic_signals
+
     query = f"""
-    [out:json][timeout:15];
-    (
-      node["highway"="traffic_signals"]({MIAOLI_SIGNALS_BBOX});
-    );
+    [out:json][timeout:25];
+    (node["highway"="traffic_signals"]({MIAOLI_SIGNALS_BBOX}););
     out body;
     """
+
     try:
         url = "https://overpass-api.de/api/interpreter"
         headers = {"User-Agent": "MiaoliMaaSPlatform/1.0"}
-        res = requests.post(url, data={"data": query}, headers=headers, timeout=4)
-        if res.status_code == 200:
-            nodes = res.json().get("elements", [])
-            if len(nodes) > 0:
-                osm_nodes = [{"name": "OSM 路口號誌", "lat": n["lat"], "lon": n["lon"]} for n in nodes]
-                cached_traffic_signals.extend(osm_nodes)
-                print(f"🚦 成功載入 OSM 紅綠燈節點：累計共 {len(cached_traffic_signals)} 處")
+
+        res = requests.post(url,data={"data": query},headers=headers,timeout=30)
+
+        res.raise_for_status()
+
+        nodes = res.json().get("elements", [])
+
+        existing = {(round(s["lat"], 5), round(s["lon"], 5))for s in cached_traffic_signals}
+
+        for n in nodes:
+
+            key = (round(n["lat"], 5),round(n["lon"], 5))
+
+            if key not in existing:
+                cached_traffic_signals.append({
+                    "name": n.get("tags", {}).get( "name", "OSM 路口號誌"),"lat": n["lat"], "lon": n["lon"]})
+                existing.add(key)
+        print(f"🚦 紅綠燈載入成功："f"共 {len(cached_traffic_signals)} 處")
     except Exception as e:
-        print(f"🚦 使用內建 {len(cached_traffic_signals)} 處實體路口號誌: {e}")
+        print(f"🚦 連線失敗，使用快取號誌資料：{e}")
 
 @app.route("/api/traffic_signals", methods=["GET"])
 def get_traffic_signals():
