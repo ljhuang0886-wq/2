@@ -31,6 +31,7 @@ try:
 except ImportError:
     pass
 
+# 載入自然語言訂票與地理編碼模組，若不存在則提供保底函式
 try:
     from nlp_parser import parse_booking, geocode_place, clean_noise
 except ImportError:
@@ -76,10 +77,13 @@ CORE_MIAOLI_BUS_STOPS = [
 
 # ==============================================================================
 # 🚦 【組員 1 負責區塊：紅綠燈號誌 & 即時塞車路況】 START
-# 修改重點：
-# 1. 可微調 cached_traffic_signals 裡的苗栗路口座標與名稱
-# 2. load_osm_traffic_signals() 目前 timeout=4 容易逾時，可調高或改用純內建資料
-# 3. 若要調整地圖上的紅綠燈樣式/標籤重疊，請搜尋下方前端的「組員 1 前端樣式」
+# 負責內容：
+#   1. 維護苗栗市區紅綠燈號誌座標清單，並透過 Overpass API 補充 OSM 號誌節點
+#      （地圖上不另外畫紅點，但會用這些座標讓小巴靠近路口時判斷紅燈停等）
+#   2. 提供兩個後端資料介面（API，白話就是讓前端地圖網頁跟後端要資料的網址）：
+#      - /api/traffic_signals：回傳紅綠燈座標清單，給前端做號誌停等判斷使用
+#      - /api/traffic_congestion：回傳主要路段壅塞狀態與車速資料
+#      ※ 組員 1 若要新增/調整號誌座標或塞車路段資料，直接改下方清單或函式即可
 # ==============================================================================
 MIAOLI_SIGNALS_BBOX = "24.52,120.78,24.59,120.85"
 cached_traffic_signals = [
@@ -102,8 +106,8 @@ cached_traffic_signals = [
     {"name": "國立聯合大學八甲大門號誌", "lat": 24.5372, "lon": 120.7889}
 ]
 
-
 def load_osm_traffic_signals():
+    """從 OpenStreetMap Overpass API 抓取苗栗範圍內的紅綠燈節點並去重合併"""
     global cached_traffic_signals
 
     query = f"""
@@ -116,32 +120,34 @@ def load_osm_traffic_signals():
         url = "https://overpass-api.de/api/interpreter"
         headers = {"User-Agent": "MiaoliMaaSPlatform/1.0"}
 
-        res = requests.post(url,data={"data": query},headers=headers,timeout=30)
-
+        res = requests.post(url, data={"data": query}, headers=headers, timeout=30)
         res.raise_for_status()
 
         nodes = res.json().get("elements", [])
-
-        existing = {(round(s["lat"], 5), round(s["lon"], 5))for s in cached_traffic_signals}
+        existing = {(round(s["lat"], 5), round(s["lon"], 5)) for s in cached_traffic_signals}
 
         for n in nodes:
-
-            key = (round(n["lat"], 5),round(n["lon"], 5))
-
+            key = (round(n["lat"], 5), round(n["lon"], 5))
             if key not in existing:
                 cached_traffic_signals.append({
-                    "name": n.get("tags", {}).get( "name", "OSM 路口號誌"),"lat": n["lat"], "lon": n["lon"]})
+                    "name": n.get("tags", {}).get("name", "OSM 路口號誌"),
+                    "lat": n["lat"],
+                    "lon": n["lon"]
+                })
                 existing.add(key)
-        print(f"🚦 紅綠燈載入成功："f"共 {len(cached_traffic_signals)} 處")
+        print(f"🚦 紅綠燈載入成功：共 {len(cached_traffic_signals)} 處")
     except Exception as e:
-        print(f"🚦 連線失敗，使用快取號誌資料：{e}")
+        # 失敗原因：外部 Overpass API 伺服器異常或逾時（例如 502 Bad Gateway），無法取得新節點，改用內建快取號誌。
+        print(f"🚦 連線失敗，使用快取號誌資料，原因：{e}")
 
 @app.route("/api/traffic_signals", methods=["GET"])
 def get_traffic_signals():
+    """把紅綠燈座標清單打包成 JSON 回傳給前端"""
     return jsonify({"success": True, "signals": cached_traffic_signals})
 
 @app.route("/api/traffic_congestion", methods=["GET"])
 def get_traffic_congestion():
+    """把各路段的塞車狀態、預估車速與路線座標打包成 JSON 回傳給前端"""
     congestion_sections = [
         {
             "road": "中正路 (南苗市場至大千醫院段)",
@@ -180,9 +186,12 @@ def get_traffic_congestion():
 
 # ==============================================================================
 # 🗺️ 【組員 2 負責區塊：苗栗地區經緯度過濾 (Geofencing)】 START
+# 負責內容：
+#   1. 定義苗栗地區的經緯度範圍（像畫一個電子圍籬），過濾掉範圍外的公車與路況事件
+#      ※ 組員 2 若要調整監測範圍，修改 MIN_LAT / MAX_LAT / MIN_LON / MAX_LON 即可
 # ==============================================================================
 def is_in_miaoli(lat, lon):
-    """判斷公車座標是否落在苗栗地區範圍內"""
+    """判斷座標是否落在苗栗地區範圍內"""
     MIN_LAT, MAX_LAT = 24.45, 24.65   # 緯度範圍（南至北）
     MIN_LON, MAX_LON = 120.75, 120.90 # 經度範圍（西至東）
     return MIN_LAT <= lat <= MAX_LAT and MIN_LON <= lon <= MAX_LON
@@ -192,16 +201,16 @@ def is_in_miaoli(lat, lon):
 
 
 # ==============================================================================
-# 🚌 【組長負責區塊：TDX 即時公車（含站名與 30 分鐘預估到站）& 臺鐵時刻】 START
+# 🚌 【TDX 即時公車、即時路況事件、30 分鐘預估到站 & 臺鐵時刻】 START
 # ==============================================================================
-# --- TDX Token 與公車快取（避免頻繁申請被限流或網路抖動時公車消失） ---
 _tdx_token_cache = {"token": None, "expire_at": 0}
 _tdx_bus_cache = {"time": 0, "buses": []}
 _tdx_eta_cache = {"time": 0, "data": []}
+_pbs_cache = {"time": 0, "accidents": []}
 
 def get_tdx_access_token():
+    """取得並快取 TDX API 存取權杖"""
     now_ts = time.time()
-    # Token 50 分鐘內直接重複使用，避免頻繁向 TDX 申請被擋
     if _tdx_token_cache["token"] and now_ts < _tdx_token_cache["expire_at"]:
         return _tdx_token_cache["token"]
 
@@ -218,10 +227,11 @@ def get_tdx_access_token():
             token = response.json().get("access_token")
             if token:
                 _tdx_token_cache["token"] = token
-                _tdx_token_cache["expire_at"] = now_ts + 3000  # 快取 50 分鐘
+                _tdx_token_cache["expire_at"] = now_ts + 3000
                 return token
     except Exception as e:
-        print(f"🚨 TDX 認證失敗: {e}")
+        # 失敗原因：TDX 認證伺服器連線逾時、網路異常，或 Client ID / Secret 設定有誤
+        print(f"🚨 TDX 認證失敗，原因：{e}")
     return _tdx_token_cache["token"]
 
 def fetch_miaoli_realtime_buses():
@@ -236,7 +246,6 @@ def fetch_miaoli_realtime_buses():
 
     headers = {"authorization": f"Bearer {token}"}
 
-    # 1. 先抓取 RealTimeNearStop 建立「車牌 -> 站牌狀態」對照表
     plate_stop_map = {}
     near_stop_urls = [
         "https://tdx.transportdata.tw/api/basic/v2/Bus/RealTimeNearStop/City/MiaoliCounty?$format=JSON",
@@ -249,14 +258,14 @@ def fetch_miaoli_realtime_buses():
                 for item in res.json():
                     plate = item.get("PlateNumb")
                     stop_name = item.get("StopName", {}).get("Zh_tw", "")
-                    event_type = item.get("A2EventType")  # 1: 進站, 0: 離站
+                    event_type = item.get("A2EventType")
                     if plate and stop_name:
                         action = "即將進站" if event_type == 1 else "目前行經"
                         plate_stop_map[plate] = f"{action}：{stop_name}"
         except Exception as e:
-            print(f"🚨 抓取 TDX 站牌動態失敗: {e}")
+            # 失敗原因：TDX 站牌即時動態 API 連線逾時或回傳格式異常，先略過站牌動態比對
+            print(f"🚨 抓取 TDX 站牌動態失敗，原因：{e}")
 
-    # 2. 抓取 RealTimeByFrequency 取得真實經緯度，並套用組員 2 的 is_in_miaoli() 過濾
     sources = [
         ("市區公車", "https://tdx.transportdata.tw/api/basic/v2/Bus/RealTimeByFrequency/City/MiaoliCounty?$format=JSON"),
         ("公路客運", "https://tdx.transportdata.tw/api/basic/v2/Bus/RealTimeByFrequency/InterCity?$format=JSON")
@@ -284,6 +293,7 @@ def fetch_miaoli_realtime_buses():
 
                         route = b.get("RouteName", {}).get("Zh_tw", "未知路線")
                         speed = int(b.get("Speed", 0) or 0)
+                        # 優先使用 RealTimeNearStop 查到的站牌動態；若查不到則改顯示目前時速
                         stop_info = plate_stop_map.get(plate, f"行駛中（時速 {speed} km/h）")
                         live_buses.append({
                             "plate": plate,
@@ -294,15 +304,14 @@ def fetch_miaoli_realtime_buses():
                             "coord": [lat, lon]
                         })
         except Exception as e:
-            print(f"🚨 抓取 TDX {bus_type}失敗: {e}")
+            # 失敗原因：TDX 公車 API 連線逾時、回傳非預期格式，或程式內變數未定義／型別錯誤
+            print(f"🚨 抓取 TDX {bus_type} 失敗，原因：{e}")
 
-    # 只有真的有抓到車時才覆蓋快取，避免逾時或限流時把地圖上的車全部清空
     if live_buses:
         _tdx_bus_cache["time"] = now_ts
         _tdx_bus_cache["buses"] = live_buses
         print(f"🚌 TDX 即時更新：苗栗範圍內共抓到 {len(live_buses)} 台真實公車")
     else:
-        # 若這次沒抓到，5 秒後再重試，期間先維持顯示上一筆公車位置
         _tdx_bus_cache["time"] = now_ts - 15
         print("⚠️ 本次 TDX 未取得新資料，暫時沿用上一筆公車位置")
 
@@ -313,6 +322,86 @@ def tdx_gray_buses():
     """提供給地圖前端顯示的真實苗栗公車"""
     buses = fetch_miaoli_realtime_buses()
     return jsonify({"success": True, "buses": buses})
+
+@app.route("/api/pbs_accidents", methods=["GET"])
+def get_pbs_accidents():
+    """抓取 TDX 省道與苗栗縣市即時路況事件 API（具快取與完整容錯）"""
+    now_ts = time.time()
+    if now_ts - _pbs_cache["time"] < 120 and _pbs_cache["accidents"]:
+        return jsonify({"success": True, "accidents": _pbs_cache["accidents"]})
+
+    try:
+        token = get_tdx_access_token()
+        if not token:
+            return jsonify({"success": True, "accidents": _pbs_cache["accidents"]})
+
+        headers = {"authorization": f"Bearer {token}"}
+        urls = [
+            "https://tdx.transportdata.tw/api/basic/v2/Road/Traffic/Live/News/ProvincialHighway?$format=JSON",
+            "https://tdx.transportdata.tw/api/basic/v2/Road/Traffic/Live/News/City/MiaoliCounty?$format=JSON"
+        ]
+
+        accidents = []
+        seen_ids = set()
+
+        for url in urls:
+            try:
+                res = requests.get(url, headers=headers, timeout=8)
+                if res.status_code == 429:
+                    # 失敗原因：短時間打 TDX 次數太高，被 TDX 限流 (429)，本次無法取得新事件，改沿用快取。
+                    print("⚠️ TDX 路況 API 達速率上限 (429)，先沿用快取或稍後再試")
+                    break
+                if res.status_code != 200:
+                    continue
+
+                raw = res.json()
+                if isinstance(raw, dict):
+                    items = raw.get("Newses") or raw.get("News") or []
+                elif isinstance(raw, list):
+                    items = raw
+                else:
+                    items = []
+
+                for item in items:
+                    try:
+                        if not isinstance(item, dict):
+                            continue
+                        news_id = str(item.get("NewsID") or item.get("Title") or "")
+                        if news_id and news_id in seen_ids:
+                            continue
+
+                        lat_raw = item.get("PositionLat")
+                        lon_raw = item.get("PositionLon")
+                        if lat_raw is None or lon_raw is None:
+                            continue
+                        lat, lon = float(lat_raw), float(lon_raw)
+
+                        if not is_in_miaoli(lat, lon):
+                            continue
+
+                        if news_id:
+                            seen_ids.add(news_id)
+                        accidents.append({
+                            "type": str(item.get("NewsCategory") or "TDX 即時路況"),
+                            "desc": str(item.get("Description") or item.get("Title") or "無詳細說明"),
+                            "area": "苗栗地區",
+                            "time": str(item.get("UpdateTime") or item.get("StartTime") or "")[:16].replace("T", " "),
+                            "coord": [lat, lon]
+                        })
+                    except Exception:
+                        continue
+            except Exception as e:
+                # 失敗原因：單一 TDX 路況來源請求逾時或資料解析失敗，改由其他來源或快取補位
+                print(f"🚨 抓取單一 TDX 路況來源失敗，原因：{e}")
+
+        _pbs_cache["time"] = now_ts
+        _pbs_cache["accidents"] = accidents
+        print(f"⚠️ TDX 即時路況更新：苗栗範圍內共 {len(accidents)} 筆事件")
+    except Exception as e:
+        # 失敗原因：路況查詢主流程發生未預期例外，先回傳現有快取避免 API 噴 500
+        print(f"🚨 get_pbs_accidents 發生例外，原因：{e}")
+
+    return jsonify({"success": True, "accidents": _pbs_cache["accidents"]})
 
 def check_origin_bus_in_30min(origin_name):
     """同時查詢上車點未來 30 分鐘內即將到站的「苗栗市區公車 + 公路客運」"""
@@ -340,7 +429,6 @@ def check_origin_bus_in_30min(origin_name):
     if token:
         headers = {"authorization": f"Bearer {token}"}
 
-        # 1. 抓取苗栗市區公車 (含 30 秒快取)
         if now_ts - _tdx_eta_cache["time"] >= 30 or not _tdx_eta_cache["data"]:
             try:
                 url = "https://tdx.transportdata.tw/api/basic/v2/Bus/EstimatedTimeOfArrival/City/MiaoliCounty?$format=JSON"
@@ -349,10 +437,10 @@ def check_origin_bus_in_30min(origin_name):
                     _tdx_eta_cache["time"] = now_ts
                     _tdx_eta_cache["data"] = res.json()
             except Exception as e:
-                print(f"🚨 抓取 TDX 市區公車預估失敗: {e}")
+                # 失敗原因：TDX 市區公車預估到站 API 逾時或回傳異常，先沿用既有快取
+                print(f"🚨 抓取 TDX 市區公車預估失敗，原因：{e}")
         eta_list.extend(_tdx_eta_cache["data"])
 
-        # 2. 抓取公路客運 InterCity (用 $filter 只查包含上車點關鍵字的站牌，例如 5658、5814)
         if keywords:
             try:
                 filter_expr = " or ".join([f"contains(StopName/Zh_tw,'{kw}')" for kw in keywords])
@@ -361,7 +449,8 @@ def check_origin_bus_in_30min(origin_name):
                 if res.status_code == 200:
                     eta_list.extend(res.json())
             except Exception as e:
-                print(f"🚨 抓取 TDX 公路客運預估失敗: {e}")
+                # 失敗原因：TDX 公路客運預估到站 API 逾時或篩選語法／回傳格式異常
+                print(f"🚨 抓取 TDX 公路客運預估失敗，原因：{e}")
 
     upcoming = []
     valid_routes = set()
@@ -376,7 +465,7 @@ def check_origin_bus_in_30min(origin_name):
         valid_routes.add(route)
 
         est_sec = item.get("EstimateTime")
-        if est_sec is not None and 0 <= est_sec <= 1800:  # 30 分鐘內
+        if est_sec is not None and 0 <= est_sec <= 1800:
             mins = max(1, int(est_sec // 60)) if est_sec >= 60 else 0
             key = (route, stop_name, mins)
             if key in seen:
@@ -396,6 +485,7 @@ def check_origin_bus_in_30min(origin_name):
     return text, valid_routes
 
 def clean_time_format(raw_time):
+    """將時間字串整理成 HH:MM 格式"""
     if not raw_time:
         return ""
     parts = str(raw_time).strip().split(":")
@@ -404,6 +494,7 @@ def clean_time_format(raw_time):
     return raw_time[:5]
 
 def get_tra_next_trains_structured():
+    """查詢苗栗火車站下一班北上/南下區間與自強等列車"""
     now = datetime.now()
     now_str = now.strftime("%H:%M")
     token = get_tdx_access_token()
@@ -450,7 +541,8 @@ def get_tra_next_trains_structured():
                     if north_local and north_express and south_local and south_express:
                         break
         except Exception as e:
-            print(f"🚨 TDX 臺鐵查詢失敗: {e}")
+            # 失敗原因：TDX 臺鐵即時看板 API 逾時或回傳格式異常，改用預設參考班次補位
+            print(f"🚨 TDX 臺鐵查詢失敗，原因：{e}")
 
     t_nl = (now + timedelta(minutes=14)).strftime("%H:%M")
     t_ne = (now + timedelta(minutes=28)).strftime("%H:%M")
@@ -474,7 +566,6 @@ def get_realtime_bus_summary_text(origin_name, valid_routes):
     now_str = datetime.now().strftime("%H:%M")
     all_buses = fetch_miaoli_realtime_buses()
 
-    # 只保留路線在 valid_routes 裡的公車（濾掉 1620 等路過國道的車）
     matched_buses = [b for b in all_buses if b["route"] in valid_routes]
 
     if not matched_buses:
@@ -486,12 +577,12 @@ def get_realtime_bus_summary_text(origin_name, valid_routes):
 
     return f"🚍 行經【{origin_name}】公車即時位置 ({now_str}，共 {len(matched_buses)} 台)：\n" + "\n".join(lines)
 # ==============================================================================
-# 🚌 【組長負責區塊：TDX】 END
+# 🚌 【TDX 即時公車、即時路況事件、30 分鐘預估到站 & 臺鐵時刻】 END
 # ==============================================================================
 
 
 # ==============================================================================
-# 🚐 【組長負責區塊：車隊調度演算法、地圖網頁、LINE / Discord 串接】
+# 🚐 【車隊調度演算法、地圖網頁、LINE / Discord 串接】 START
 # ==============================================================================
 fleet = {
     "501": {
@@ -516,19 +607,23 @@ task_counter = 0
 user_sessions = {}
 
 def get_vehicle_remaining(vid):
+    """計算指定車輛目前剩餘空位"""
     v = fleet[vid]
     reserved = sum(o["passengers"] for o in v["orders"].values())
     occupied = max(v["current_passengers"], reserved)
     return max(0, v["capacity"] - occupied)
 
 def dist_sq(c1, c2):
+    """計算兩點座標平方差（用於快速比較距離）"""
     return (c1[0] - c2[0])**2 + (c1[1] - c2[1])**2
 
 def calc_route_total_distance(stops):
+    """計算路線總長度"""
     if len(stops) < 2: return 0.0
     return sum(math.sqrt(dist_sq(stops[k]["coord"], stops[k + 1]["coord"])) for k in range(len(stops) - 1))
 
 def check_route_capacity(stops, initial_pax):
+    """檢查插單後沿途載客數是否超過 5 人座上限"""
     cur = initial_pax
     for s in stops:
         if s.get("type") == "pickup":
@@ -540,6 +635,7 @@ def check_route_capacity(stops, initial_pax):
     return True
 
 def evaluate_best_insertion_for_vehicle(vid, p_node, d_node):
+    """評估單一車輛插入上下車點的最小繞路成本"""
     v_stops = fleet[vid]["stops"]
     original_dist = calc_route_total_distance(v_stops)
     n = len(v_stops)
@@ -559,6 +655,7 @@ def evaluate_best_insertion_for_vehicle(vid, p_node, d_node):
     return best_marginal_cost, best_candidate_route
 
 def find_best_vehicle_and_insert(p_coord, d_coord, p_name, d_name, passengers):
+    """挑選最合適的隨行小巴並將新訂單插入路線"""
     global task_counter
     best_vid = None
     min_cost = float("inf")
@@ -612,6 +709,7 @@ def find_best_vehicle_and_insert(p_coord, d_coord, p_name, d_name, passengers):
     return best_vid, new_order
 
 def vehicle_complete_stop(vid, stop_idx=1):
+    """車輛完成下一站停靠後更新站點與訂單狀態"""
     if vid not in fleet: return
     v = fleet[vid]
     if len(v["stops"]) > 1:
@@ -636,6 +734,7 @@ discord_client = discord.Client(intents=intents)
 discord_loop = None
 
 def push_discord_fleet(new_order, vid, map_url):
+    """推播派車指派資訊至 Discord 頻道"""
     global discord_loop
     if not discord_loop or not discord_client.is_ready() or DISCORD_CHANNEL_ID == 0:
         return
@@ -653,11 +752,13 @@ def push_discord_fleet(new_order, vid, map_url):
             )
             await ch.send(content)
         except Exception as e:
-            print(f"❌ Discord 推播失敗: {e}")
+            # 失敗原因：Discord 頻道權限不足、頻道 ID 有誤，或 Discord 連線暫時中斷
+            print(f"❌ Discord 推播失敗，原因：{e}")
     asyncio.run_coroutine_threadsafe(_run(), discord_loop)
 
 @app.route("/api/fleet_status", methods=["GET"])
 def fleet_status():
+    """回傳車隊即時載客、空位與路線站點"""
     data = {}
     for vid, v in fleet.items():
         total_pax = max(v["current_passengers"], sum(o["passengers"] for o in v["orders"].values()))
@@ -674,6 +775,7 @@ def fleet_status():
 
 @app.route("/api/update_passengers", methods=["POST"])
 def update_passengers():
+    """更新車上人數並推進已完成站點"""
     req = request.get_json() or {}
     vid = req.get("vid")
     delta = int(req.get("delta", 0))
@@ -685,6 +787,7 @@ def update_passengers():
 
 @app.route("/api/reset_all", methods=["GET"])
 def reset_all():
+    """重置所有派車訂單與車隊狀態"""
     global fleet, task_counter
     task_counter = 0
     for vid in fleet:
@@ -696,6 +799,7 @@ def reset_all():
 # ----------------- 1. 即時動態地圖 -----------------
 @app.route("/map", methods=["GET"])
 def show_map():
+    """渲染即時動態地圖網頁"""
     map_html = """<!DOCTYPE html>
 <html lang="zh-TW">
 <head>
@@ -767,22 +871,6 @@ def show_map():
     
     .metro-gray-bus-pin { position: relative; display: flex; align-items: center; justify-content: center; width: 32px; height: 32px; border-radius: 50%; background: #ffffff; box-shadow: 0 3px 12px rgba(0,0,0,0.4); border: 2.8px solid #64748b; }
     .bus-tag-gray { position: absolute; bottom: -9px; left: 50%; transform: translateX(-50%); background: #334155; color: #ffffff; font-size: 9px; font-weight: 800; padding: 1px 5px; border-radius: 4px; white-space: nowrap; }
-
-    /* 🚦 組員 1 前端樣式：實體號誌常駐標籤 */
-    .signal-permanent-tooltip {
-      background: #0f172a !important;
-      color: #fef08a !important;
-      border: 1.5px solid #facc15 !important;
-      border-radius: 8px !important;
-      padding: 3px 8px !important;
-      box-shadow: 0 0 10px rgba(250, 204, 21, 0.7) !important;
-      font-size: 11px !important;
-      font-family: sans-serif !important;
-      white-space: nowrap !important;
-    }
-    .signal-permanent-tooltip::before {
-      border-top-color: #facc15 !important;
-    }
   </style>
 </head>
 <body>
@@ -808,7 +896,6 @@ def show_map():
   <div class="kakao-side-tools">
     <div class="side-icon-btn" title="查看名單" onclick="toggleDrawer()">📋</div>
     <div class="side-icon-btn" title="切換塞車路網" onclick="toggleCongestionLayer()">🚗</div>
-    <div class="side-icon-btn" title="聚焦號誌路口" onclick="focusSignalView()">🚥</div>
     <div class="side-icon-btn" title="回到中心" onclick="map.setView([24.5550, 120.8160], 14);">🎯</div>
   </div>
 
@@ -833,105 +920,57 @@ def show_map():
   <script src="https://cdn.jsdelivr.net/npm/leaflet-polylinedecorator@1.6.0/dist/leaflet.polylineDecorator.min.js"></script>
   <script>
     const map = L.map('map', { zoomControl: false }).setView([24.5550, 120.8160], 14);
-    L.tileLayer('https://mt1.google.com/vt/lyrs=m&hl=zh-TW&x={x}&y={y}&z={z}', { maxZoom: 20 }).addTo(map);
+    const baseLayer = L.tileLayer('https://mt1.google.com/vt/lyrs=m&hl=zh-TW&x={x}&y={y}&z={z}', { maxZoom: 20 });
+    const trafficLayer = L.tileLayer('https://mt1.google.com/vt/lyrs=m,traffic&hl=zh-TW&x={x}&y={y}&z={z}', { maxZoom: 20 }).addTo(map);
 
     let activeVid = "501";
     let isDrawerOpen = false;
     let grayBusMarkers = [];
-    let signalMarkers = [];
-    let targetSignalMarker = null;
-    let congestionPolylines = [];
-    let showCongestion = true;
+    let accidentMarkers = [];
 
+    function fetchPbsAccidents() {
+      fetch('/api/pbs_accidents').then(res => res.json()).then(resData => {
+        if (!resData.success) return;
+        accidentMarkers.forEach(m => map.removeLayer(m));
+        accidentMarkers = [];
+
+        resData.accidents.forEach(a => {
+          const marker = L.marker(a.coord, {
+            zIndexOffset: 2500,
+            icon: L.divIcon({
+              html: '<div style="width:28px; height:28px; border-radius:50%; background:#f59e0b; border:2px solid #fff; display:flex; align-items:center; justify-content:center; font-size:15px; box-shadow:0 3px 8px rgba(0,0,0,0.4);">⚠️</div>',
+              iconSize: [28, 28],
+              iconAnchor: [14, 14]
+            })
+          }).bindPopup(
+            '<div style="font-size:14px; font-weight:bold; color:#b91c1c; margin-bottom:4px;">⚠️ 即時路況：' + a.type + '</div>' +
+            '<div style="font-size:12px; color:#334155;">' + a.desc + '<br><span style="color:#64748b;">時間：' + a.time + '</span></div>'
+          ).addTo(map);
+          accidentMarkers.push(marker);
+        });
+      });
+    }
+
+    fetchPbsAccidents();
+    setInterval(fetchPbsAccidents, 60000);
+
+    // 保留紅綠燈座標供小巴停等判斷，但不另外在地圖上畫紅點
     let osmSignals = [];
     let congestionData = [];
-
     const LANE_OFFSETS = {
-      "501": [0.00022, -0.00022],
-      "502": [-0.00022, 0.00022]
+      "501": [0, 0],
+      "502": [0, 0]
     };
 
-    // 🚦 組員 1 前端渲染：繪製紅綠燈（資料直接從後端 /api/traffic_signals 讀取）
-    function renderAllSignals(signals) {
-      signalMarkers.forEach(m => map.removeLayer(m));
-      signalMarkers = [];
-
-      signals.forEach(s => {
-        const circle = L.circleMarker([s.lat, s.lon], {
-          radius: 11,
-          color: '#facc15',
-          weight: 3.5,
-          fillColor: '#dc2626',
-          fillOpacity: 1,
-          zIndexOffset: 3000
-        }).addTo(map);
-
-        circle.bindTooltip("<span style='font-size:11px; font-weight:800;'>🚦 " + s.name.replace("號誌", "") + "</span>", {
-          permanent: true,
-          direction: "top",
-          offset: [0, -12],
-          className: "signal-permanent-tooltip"
-        });
-
-        circle.bindPopup(
-          "<div style='font-size:14px; font-weight:bold; color:#0f172a; margin-bottom:4px;'>🚦 " + s.name + "</div>" +
-          "<div style='font-size:12px; color:#475569;'>實體交通號誌運作中（紅黃綠循環）<br>座標：" + s.lat.toFixed(4) + ", " + s.lon.toFixed(4) + "</div>"
-        );
-
-        if (s.name.indexOf("南苗市場") !== -1) {
-          targetSignalMarker = circle;
-        }
-
-        signalMarkers.push(circle);
-      });
-    }
-
-    function renderAllCongestion(sections) {
-      congestionPolylines.forEach(p => map.removeLayer(p));
-      congestionPolylines = [];
-
-      sections.forEach(sec => {
-        let color = sec.status === 'red' ? '#ef4444' : (sec.status === 'yellow' ? '#f59e0b' : '#22c55e');
-        let weight = sec.status === 'red' ? 7 : 5;
-        let line = L.polyline(sec.coords, {
-          color: color,
-          weight: weight,
-          opacity: 0.88,
-          lineCap: 'round',
-          lineJoin: 'round'
-        }).bindPopup('<b>' + sec.road + '</b><br>狀態：' + (sec.status === 'red' ? '🔴 嚴重壅塞' : (sec.status === 'yellow' ? '🟡 車多緩慢' : '🟢 全線順暢')) + '<br>即時車速：' + sec.speed + ' km/h<br>說明：' + sec.desc).addTo(map);
-        congestionPolylines.push(line);
-      });
-    }
-
-    // 啟動時從後端讀取組員 1 設定的紅綠燈與塞車路段
     fetch('/api/traffic_signals').then(res => res.json()).then(data => {
       if (data.success) {
         osmSignals = data.signals;
-        renderAllSignals(osmSignals);
       }
     });
-
-    fetch('/api/traffic_congestion').then(res => res.json()).then(data => {
-      if (data.success) {
-        congestionData = data.sections;
-        renderAllCongestion(congestionData);
-      }
-    });
-
-    function focusSignalView() {
-      map.setView([24.5518, 120.8168], 16);
-      if (targetSignalMarker) {
-        setTimeout(() => { targetSignalMarker.openPopup(); }, 250);
-      }
-    }
 
     function toggleCongestionLayer() {
-      showCongestion = !showCongestion;
-      congestionPolylines.forEach(p => {
-        if (showCongestion) map.addLayer(p);
-        else map.removeLayer(p);
-      });
+      if (map.hasLayer(trafficLayer)) { map.removeLayer(trafficLayer); map.addLayer(baseLayer); }
+      else { map.removeLayer(baseLayer); map.addLayer(trafficLayer); }
     }
 
     function toggleDrawer() {
@@ -1152,7 +1191,7 @@ def show_map():
         }
       }
 
-      if (nearSignal && Math.random() < 0.45) {
+      if (nearSignal) {
         state.lightStatus = "🔴 紅燈停等 (" + nearSignalName.slice(0, 4) + ")";
         state.speed = 0;
         state.targetSpeed = 0;
@@ -1252,6 +1291,7 @@ def show_map():
 # ----------------- 2. 司機儀表 -----------------
 @app.route("/driver", methods=["GET"])
 def driver_dashboard():
+    """渲染司機／調度端檢視頁面"""
     driver_html = """<!DOCTYPE html>
 <html lang="zh-TW">
 <head>
@@ -1321,12 +1361,14 @@ def driver_dashboard():
 # ----------------- 3. LINE 智能流程 -----------------
 @app.route("/callback", methods=["POST"])
 def callback():
+    """接收 LINE Webhook 事件"""
     sig = request.headers.get("X-Line-Signature", "")
     body = request.get_data(as_text=True)
     try:
         handler.handle(body, sig)
     except Exception as e:
-        print(f"🚨 Webhook 處理失敗: {e}")
+        # 失敗原因：LINE 簽章驗證失敗、請求內容格式有誤，或處理訊息時發生例外
+        print(f"🚨 Webhook 處理失敗，原因：{e}")
         traceback.print_exc()
     return "OK", 200
 
@@ -1369,6 +1411,7 @@ def build_transit_recommend_msg(origin_name, dest_name):
     )
 
 def prompt_for_origin():
+    """引導使用者選擇或發送上車點"""
     quick_reply = QuickReply(items=[
         QuickReplyItem(action=LocationAction(label="📍 發送目前 GPS 位置")),
         QuickReplyItem(action=MessageAction(label="二坪山站", text="二坪山站")),
@@ -1382,6 +1425,7 @@ def prompt_for_origin():
     )
 
 def prompt_for_passengers(origin_name):
+    """引導使用者選擇搭乘人數"""
     quick_reply = QuickReply(items=[
         QuickReplyItem(action=MessageAction(label="👤 1 位", text="1人")),
         QuickReplyItem(action=MessageAction(label="👥 2 位", text="2人")),
@@ -1395,6 +1439,7 @@ def prompt_for_passengers(origin_name):
     )
 
 def prompt_for_destination(origin_name, passengers, warning_text=None):
+    """引導使用者選擇下車點"""
     all_hotspots = [
         ("二坪山站", "二坪山站"),
         ("八甲校區1站", "八甲校區1站"),
@@ -1418,6 +1463,7 @@ def prompt_for_destination(origin_name, passengers, warning_text=None):
     )
 
 def resolve_known_places(name):
+    """解析常見地點名稱與座標"""
     clean = name.strip()
     if any(k in clean for k in ["八甲", "八甲1", "八甲校區1", "總務處", "資訊處"]):
         return "國立聯合大學八甲校區1站", BAJIA_OFFICE_COORD
@@ -1430,6 +1476,7 @@ def resolve_known_places(name):
     return clean, geocode_place(clean)
 
 def is_same_location(p_name, p_coord, d_name, d_coord):
+    """防呆判斷起點與終點是否相同或過近"""
     if "二坪" in p_name and "二坪" in d_name: return True
     if "八甲" in p_name and "八甲" in d_name: return True
     if "大千" in p_name and "大千" in d_name: return True
@@ -1440,6 +1487,7 @@ def is_same_location(p_name, p_coord, d_name, d_coord):
     return False
 
 def finalize_booking(orig_name, orig_coord, dest_name, dest_coord, passengers, reply_token):
+    """完成派車指派、推送 Discord 通知並回覆 LINE"""
     if orig_coord and isinstance(orig_coord, list) and orig_coord != DEPOT_COORD:
         final_orig_name, final_orig_coord = orig_name, orig_coord
     else:
@@ -1481,6 +1529,7 @@ def finalize_booking(orig_name, orig_coord, dest_name, dest_coord, passengers, r
 
 @handler.add(MessageEvent, message=LocationMessageContent)
 def on_location(event):
+    """處理 LINE GPS 位置訊息"""
     global user_sessions
     user_id = event.source.user_id
     lat = event.message.latitude
@@ -1513,6 +1562,7 @@ def on_location(event):
 
 @handler.add(MessageEvent, message=TextMessageContent)
 def on_msg(event):
+    """處理 LINE 文字訊息"""
     global user_sessions
     user_id = event.source.user_id
     text = event.message.text.strip()
@@ -1628,12 +1678,14 @@ def on_msg(event):
 # ----------------- 4. Discord 管理員指令 -----------------
 @discord_client.event
 async def on_ready():
+    """Discord 機器人登入完成後記錄事件迴圈"""
     global discord_loop
     discord_loop = asyncio.get_running_loop()
     print(f"✅ Discord 機器人已就緒: {discord_client.user}")
 
 @discord_client.event
 async def on_message(message):
+    """處理 Discord 管理員查詢與重置指令"""
     global fleet, task_counter
     if message.author == discord_client.user:
         return
@@ -1649,6 +1701,7 @@ async def on_message(message):
         await message.channel.send("🔄 車隊已重置")
 
 def start_discord():
+    """在背景執行緒啟動 Discord 機器人並自動重連"""
     global discord_loop
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
@@ -1657,10 +1710,11 @@ def start_discord():
         try:
             loop.run_until_complete(discord_client.start(DISCORD_BOT_TOKEN, reconnect=True))
         except Exception:
+            # 失敗原因：Discord Token 無效、網路中斷或 Gateway 連線異常，等待 3 秒後自動重試
             time.sleep(3)
 
 if __name__ == "__main__":
     threading.Thread(target=load_osm_traffic_signals, daemon=True).start()
     threading.Thread(target=start_discord, daemon=True).start()
-    port = int(os.environ.get("PORT", 5000))
+    port = int(os.environ.get("PORT", 5001))
     app.run(host="0.0.0.0", port=port)
